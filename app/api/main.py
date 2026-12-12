@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.adapters.inbound.http import bookings, flights, health, meta, orders, watches
+from app.adapters.inbound.http import admin, bookings, cases, flights, health, meta, operations, orders, watches
 from app.adapters.inbound.http.errors import validation_error_handler
 from app.adapters.outbound.persistence.database import SessionFactory, engine, initialize_schema
 from app.adapters.outbound.persistence.seed import seed_demo_data
@@ -54,12 +54,15 @@ async def trace_http_requests(request, call_next):
         return response
 
 
+app.include_router(cases.router)
 app.include_router(bookings.router)
 app.include_router(flights.router)
 app.include_router(orders.router)
 app.include_router(watches.router)
+app.include_router(admin.router)
 app.include_router(health.router)
 app.include_router(meta.router)
+app.include_router(operations.router)
 
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 
