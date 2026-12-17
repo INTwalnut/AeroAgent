@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+var
+config.json
+plugin/node_modules
+plugin
+tests
+docs
+.archify
+.superpowers
+.uv-cache

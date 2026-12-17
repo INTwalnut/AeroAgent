@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Run backend tests
+        run: uv run pytest -q
+      - name: Check docstrings
+        run: uv run python scripts/check_docstrings.py
+
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install plugin dependencies
+        working-directory: plugin
+        run: npm ci
+      - name: Check plugin syntax
+        working-directory: plugin
+        run: node --check client.js && node --check index.js
+      - name: Run plugin tests
+        working-directory: plugin
+        run: npm test
