@@ -167,7 +167,7 @@ def test_fulfillment_rejected_does_not_mutate_order(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_fulfillment_timeout_is_unknown_and_retry_uses_same_operation(tmp_path, monkeypatch):
+def test_fulfillment_timeout_stays_unknown_on_redelivery(tmp_path, monkeypatch):
     async def run():
         engine, factory = _factory(tmp_path)
         await _create_schema(engine)
@@ -186,10 +186,11 @@ def test_fulfillment_timeout_is_unknown_and_retry_uses_same_operation(tmp_path, 
             assert (await session.get(ServiceCaseRecord, f"case-timeout-fulfillment")).status == "RESULT_UNKNOWN"
             assert await session.scalar(select(func.count()).select_from(LedgerRecord)) == 0
 
-        completed = await fulfillment.fulfill_operation(operation_id, gateway)
-        assert completed["status"] == "REFUNDED" and completed["operation_id"] == operation_id
+        replay = await fulfillment.fulfill_operation(operation_id, gateway)
+        assert replay["status"] == "RESULT_UNKNOWN" and replay["idempotent"]
+        assert await gateway.find_by_idempotency_key("timeout-fulfillment") is None
         async with factory() as session:
-            assert (await session.get(OrderRecord, order_id)).status == "REFUNDED"
+            assert (await session.get(OrderRecord, order_id)).status == "ISSUED"
             assert await session.scalar(select(func.count()).select_from(OperationRecord)) == 1
         await engine.dispose()
     asyncio.run(run())
@@ -212,8 +213,15 @@ def test_reconcile_resolves_unknown_operation_with_same_key(tmp_path, monkeypatc
 
         monkeypatch.setattr(operations_api, "SessionFactory", factory)
         monkeypatch.setattr(operations_api, "_gateway", lambda: gateway)
-        result = await operations_api.reconcile_operation(
-            operation_id, Principal(user_id, frozenset({"user"})))
+        principal = Principal(user_id, frozenset({"user"}))
+        missing = await operations_api.reconcile_operation(operation_id, principal)
+        assert missing["status"] == "RESULT_UNKNOWN" and not missing["reconciled"]
+        # 模拟航司稍后返回回执，对账接口自身不得再提交。
+        async with factory() as session:
+            session.add(AirlineReceiptRecord(idempotency_key="reconcile-key",
+                receipt={"status": "ACCEPTED"}, created_at=datetime.now(timezone.utc)))
+            await session.commit()
+        result = await operations_api.reconcile_operation(operation_id, principal)
         assert result["reconciled"] is True
         assert result["status"] == "REFUNDED"
         async with factory() as session:

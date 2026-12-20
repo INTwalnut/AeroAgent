@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app.adapters.inbound.http.auth import Principal, get_principal
 from app.adapters.outbound.persistence.database import SessionFactory
 from app.adapters.outbound.persistence.models import FlightRecord
+from app.application.booking import has_departed
 from app.application.seed import PRODUCTS, TAX
 
 router = APIRouter(prefix="/api/v1", tags=["flights"])
@@ -14,9 +15,7 @@ router = APIRouter(prefix="/api/v1", tags=["flights"])
 
 def _availability(flight: FlightRecord, fares: list[dict]) -> tuple[bool, str | None]:
     """把航班和票价快照映射为稳定的可预订状态；不代表实时库存。"""
-    from app import config as S
-
-    if flight.date < S.now().date().isoformat():
+    if has_departed(flight):
         return False, "FLIGHT_DEPARTED"
     if flight.status == "cancelled":
         return False, "FLIGHT_CANCELLED"

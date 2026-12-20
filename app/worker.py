@@ -5,16 +5,17 @@ import logging
 import os
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.adapters.outbound.persistence.database import SessionFactory
-from app.adapters.outbound.persistence.models import OutboxRecord, EvaluationRunRecord
+from app.adapters.outbound.persistence.models import OutboxRecord, EvaluationRunRecord, OperationRecord
 from app.adapters.outbound.messaging.streams import Streams
 from app.application.cases.service import run_case_turn, utcnow
 from app.application.agents.transaction_agent import ConfirmedQuoteCommand, TicketTransactionAgent
 from app.adapters.outbound.telemetry.tracing import configure_tracing
 from app import evaluation
 from app.application.monitoring import evaluate_all_watches
+from app.application.fulfillment import settle_operation
 
 logger = logging.getLogger(__name__)
 WATCH_EVALUATION_INTERVAL_SECONDS = max(1.0, float(os.getenv(
@@ -136,6 +137,21 @@ async def _process(kind: str, payload: dict) -> None:
         raise ValueError(f"未知任务类型：{kind}")
 
 
+async def _recover_fulfillment() -> None:
+    """单进程启动时重投尚未提交的交易，已提交的交易只允许按原键对账。"""
+    async with SessionFactory() as session:
+        pending = select(OperationRecord.operation_id).where(OperationRecord.status == "PENDING")
+        await session.execute(update(OutboxRecord).where(
+            OutboxRecord.topic == "fulfillment.submit", OutboxRecord.aggregate_id.in_(pending),
+            OutboxRecord.published_at.is_not(None)).values(published_at=None))
+        submitted = list(await session.scalars(select(OperationRecord.operation_id).where(
+            OperationRecord.status == "SUBMITTED")))
+        await session.commit()
+    for operation_id in submitted:
+        await settle_operation(operation_id, {"status": "UNKNOWN", "code": "SUBMISSION_INTERRUPTED",
+            "message": "提交期间服务中断，请核对航司回执", "retryable": True})
+
+
 async def _dispatch_outbox(streams: Streams) -> None:
     """将未发布 Outbox 记录按序写入任务流；入流成功后才标记发布时间，崩溃时允许重复投递。"""
     async with SessionFactory() as session:
@@ -155,6 +171,7 @@ async def run_worker() -> None:
     streams = Streams()
     next_watch_evaluation = 0.0
     try:
+        await _recover_fulfillment()
         while True:
             loop = asyncio.get_running_loop()
             if loop.time() >= next_watch_evaluation:

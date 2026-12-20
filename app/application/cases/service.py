@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from opentelemetry import trace
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.application.agents.main_agent import MainServiceAgent
 from app.application.agents.llm import LLMError
@@ -307,16 +308,29 @@ async def create_confirmed_operation(quote_id: str, user_id: str, confirmation_i
                      "request": {"customer_amount": customer_amount, "supplier_amount": amount,
                                  "platform_variance": platform_variance, "pricing": current},
                      "response": {}, "created_at": now, "updated_at": now}
-        cas = await session.execute(update(QuoteRecord)
-                                    .where(QuoteRecord.quote_id == quote_id,
-                                           QuoteRecord.status == "OFFERED")
-                                    .values(status="CONFIRMED", confirmed_at=now,
-                                            confirmation_id=confirmation_id,
-                                            current_amount_at_review=amount,
-                                            platform_variance=platform_variance))
+        try:
+            cas = await session.execute(update(QuoteRecord)
+                .where(QuoteRecord.quote_id == quote_id, QuoteRecord.status == "OFFERED")
+                .values(status="CONFIRMED", confirmed_at=now, confirmation_id=confirmation_id,
+                        current_amount_at_review=amount, platform_variance=platform_variance))
+        except IntegrityError as exc:
+            await session.rollback()
+            owner = await session.scalar(select(QuoteRecord.quote_id).where(
+                QuoteRecord.confirmation_id == confirmation_id))
+            if owner and owner != quote_id:
+                raise ValueError("确认号已用于其他报价") from exc
+            raise
         if cas.rowcount != 1:
             await session.rollback()
             return await _replay_confirmed_operation(session, quote_id, confirmation_id)
+        # 报价条件更新已取得 SQLite 写锁；在同一事务内重查，覆盖跨案件并发确认。
+        order_status = await session.scalar(select(OrderRecord.status).where(
+            OrderRecord.order_id == quote.order_id).with_for_update())
+        active = await session.scalar(select(OperationRecord.operation_id).where(
+            OperationRecord.order_id == quote.order_id,
+            OperationRecord.status.in_(["PENDING", "SUBMITTED", "RESULT_UNKNOWN", "SUCCEEDED"])))
+        if order_status != "ISSUED" or active:
+            raise ValueError("该订单已办理或有操作待完成，请先查看原办理结果")
         # 同一案件只能有一个替代报价被选中；条件更新在 SQLite 并发下也强制单操作不变量。
         selected = await session.execute(update(ServiceCaseRecord)
             .where(ServiceCaseRecord.case_id == case.case_id,
@@ -339,7 +353,14 @@ async def create_confirmed_operation(quote_id: str, user_id: str, confirmation_i
                                 payload={"operation_id": operation_id, "confirmed_amount": quote.amount,
                                          "current_amount": amount, "platform_variance": platform_variance},
                                 created_at=now))
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if await session.scalar(select(OperationRecord.operation_id).where(
+                    OperationRecord.idempotency_key == idempotency_key)):
+                raise ValueError("幂等键已被其他报价使用") from exc
+            raise
         await record_case_event(case.case_id, "quote.confirmed", {"quote_id": quote_id,
                                 "operation_id": operation_id, "amount": customer_amount})
         return {"status": "ACCEPTED", "operation_id": operation_id, "amount": customer_amount,

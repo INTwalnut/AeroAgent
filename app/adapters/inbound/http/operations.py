@@ -70,17 +70,10 @@ async def reconcile_operation(operation_id: str, principal: Principal = Depends(
                 "reason": "当前状态无需对账"}
     gateway = _gateway()
     found = await gateway.find_by_idempotency_key(operation.idempotency_key)
-    if found is None or found.get("status") == "UNKNOWN":
-        # 超时后回执可能缺失；用同一幂等键再查一次，避免把已成功办理永久挂在未知态。
-        found = await gateway.submit({
-            "idempotency_key": operation.idempotency_key,
-            "order_id": operation.order_id,
-            "action": operation.action,
-            "amount": operation.amount,
-            "pricing": (operation.request or {}).get("final_pricing", {}),
-        })
+    # 查询不到回执也不能推断原请求失败；不在对账路径重新提交。
+    found = found or {}
     if found.get("status") not in {"ACCEPTED", "REJECTED"}:
         return {"operation_id": operation_id, "status": "RESULT_UNKNOWN", "reconciled": False,
                 "reason": found.get("message") or "航司暂未返回结果，请稍后再试"}
     settled = await settle_operation(operation_id, found)
-    return {"operation_id": operation_id, "reconciled": True, **settled}
+    return {"operation_id": operation_id, "reconciled": settled["status"] != "RESULT_UNKNOWN", **settled}

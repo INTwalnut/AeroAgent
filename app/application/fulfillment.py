@@ -1,11 +1,9 @@
 """已确认写侧履约与账本入账，覆盖价格复核和未知结果。"""
-import hashlib
-from datetime import timezone
+from sqlalchemy import update
 
 from app.adapters.outbound.persistence.database import SessionFactory
 from app.adapters.outbound.persistence.models import (
     AuditRecord,
-    FlightRecord,
     LedgerRecord,
     OperationRecord,
     OrderRecord,
@@ -18,21 +16,27 @@ from app.application.pricing import PricingError, calculate
 from app.domain.pricing.price_review import review_confirmed_quote, refund_decrease_requires_confirmation
 
 
-def _ticket_no(idempotency_key: str, flight_no: str) -> str:
-    """由幂等键和目标航班确定性生成票号；重复办理同一操作不会产生新票号。"""
-    digest = hashlib.sha256(f"{idempotency_key}:{flight_no}".encode()).hexdigest()
-    return f"781-{int(digest[:16], 16) % 10**10:010d}"
+async def _claim(session, operation_id: str, states: tuple[str, ...]):
+    """在读取订单前取得写锁，防止并发提交或迟到的回执覆盖终态。"""
+    return await session.scalar(update(OperationRecord).where(
+        OperationRecord.operation_id == operation_id, OperationRecord.status.in_(states)
+    ).values(updated_at=utcnow()).returning(OperationRecord))
+
+
+async def _replay(session, operation_id: str) -> dict:
+    operation = await session.get(OperationRecord, operation_id)
+    if operation is None:
+        raise LookupError(f"办理记录不存在：{operation_id}")
+    return {"operation_id": operation_id, "status": operation.status, "idempotent": True}
 
 
 async def fulfill_operation(operation_id: str, airline: AirlineGateway) -> dict:
     """提交航司前复核价格并持久化唯一结果；超时标记结果未知，避免盲目重试造成重复出票。"""
     requote: tuple[str, dict] | None = None
     async with SessionFactory() as session:
-        operation = await session.get(OperationRecord, operation_id, with_for_update=True)
+        operation = await _claim(session, operation_id, ("PENDING",))
         if operation is None:
-            raise LookupError(f"办理记录不存在：{operation_id}")
-        if operation.status in {"SUCCEEDED", "FAILED", "REQUOTE_REQUIRED"}:
-            return {"operation_id": operation_id, "status": operation.status, "idempotent": True}
+            return await _replay(session, operation_id)
         quote = await session.get(QuoteRecord, operation.quote_id, with_for_update=True)
         order = await session.get(OrderRecord, operation.order_id, with_for_update=True)
         if quote is None or order is None:
@@ -61,6 +65,8 @@ async def fulfill_operation(operation_id: str, airline: AirlineGateway) -> dict:
         target = (quote.details[0].get("pricing", {}).get("target") or {}) if quote.details else {}
         try:
             current = await calculate(session, quote.order_id, quote.action, target.get("date"), target.get("flight_no"))
+            if not current["allowed"]:
+                raise PricingError("NO_LONGER_ALLOWED", current["reason"])
         except PricingError as exc:
             operation.status = "FAILED"
             operation.response = {"reason": str(exc), "code": exc.code}
@@ -88,7 +94,7 @@ async def fulfill_operation(operation_id: str, airline: AirlineGateway) -> dict:
             await session.commit()
             requote = (quote.quote_id, current)
         else:
-            # 先持久化 SUBMITTED 和幂等键再调用外部网关，崩溃后可按同一键核对或重放。
+            # 先持久化 SUBMITTED 和幂等键再调用外部网关，崩溃后可按同一键核对。
             operation.status = "SUBMITTED"
             operation.request = {**operation.request, "final_pricing": current,
                                  "customer_amount": customer_amount, "platform_variance": variance}
@@ -113,15 +119,25 @@ async def fulfill_operation(operation_id: str, airline: AirlineGateway) -> dict:
         # 超时不等于航司未出票，只能进入待核对状态，禁止按明确失败自动重试。
         supplier_result = {"status": "TIMEOUT", "code": "SUPPLIER_TIMEOUT",
                            "message": str(exc) or "航司响应超时，办理结果待核对", "retryable": True}
-
+    except Exception as exc:
+        # 调用已开始，适配器抛错时也无法证明航司没有受理。
+        supplier_result = {"status": "UNKNOWN", "code": "SUPPLIER_ERROR",
+                           "message": f"航司调用异常（{type(exc).__name__}），请核对回执", "retryable": True}
     return await settle_operation(operation_id, supplier_result)
 
 
 async def settle_operation(operation_id: str, supplier_result: dict) -> dict:
     """把航司最终结果落到订单、账本、报价与案件；提交与对账共用同一收口。"""
-    if supplier_result.get("status") != "ACCEPTED":
-        async with SessionFactory() as session:
-            operation = await session.get(OperationRecord, operation_id, with_for_update=True)
+    async with SessionFactory() as session:
+        operation = await _claim(session, operation_id, ("SUBMITTED", "RESULT_UNKNOWN"))
+        if operation is None:
+            return await _replay(session, operation_id)
+        ticket = supplier_result.get("ticket_no")
+        if (supplier_result.get("status") == "ACCEPTED" and operation.action == "CHANGE"
+                and (not isinstance(ticket, str) or not ticket.strip())):
+            supplier_result = {"status": "UNKNOWN", "code": "MISSING_TICKET_NO",
+                               "message": "航司尚未返回新票号", "retryable": True}
+        if supplier_result.get("status") != "ACCEPTED":
             quote = await session.get(QuoteRecord, operation.quote_id, with_for_update=True)
             now = utcnow()
             rejected = supplier_result.get("status") == "REJECTED"
@@ -134,23 +150,28 @@ async def settle_operation(operation_id: str, supplier_result: dict) -> dict:
                 case.updated_at = now
                 case.result = {**case.result, "operation": {"operation_id": operation_id, **supplier_result}}
             await session.commit()
-        event_type = "fulfillment.rejected" if rejected else "fulfillment.result_unknown"
-        await record_case_event(quote.case_id, event_type, {"operation_id": operation_id, **supplier_result})
-        return {"operation_id": operation_id, **supplier_result, "status": operation.status}
+            event_type = "fulfillment.rejected" if rejected else "fulfillment.result_unknown"
+            await record_case_event(quote.case_id, event_type, {"operation_id": operation_id, **supplier_result})
+            return {"operation_id": operation_id, **supplier_result, "status": operation.status}
 
-    async with SessionFactory() as session:
-        operation = await session.get(OperationRecord, operation_id, with_for_update=True)
-        if operation.status == "SUCCEEDED":
-            return {"operation_id": operation_id, **operation.response, "idempotent": True}
         quote = await session.get(QuoteRecord, operation.quote_id, with_for_update=True)
         order = await session.get(OrderRecord, operation.order_id, with_for_update=True)
         now = utcnow()
+        if order.status != "ISSUED":
+            # 兼容历史重复操作：保留回执交人工核对，不再改写订单或记账。
+            operation.status = "FAILED"
+            operation.response = {"code": "ORDER_ALREADY_PROCESSED", "receipt": supplier_result}
+            case = await session.get(ServiceCaseRecord, quote.case_id, with_for_update=True)
+            case.status, case.updated_at = "HUMAN_REVIEW", now
+            await session.commit()
+            await record_case_event(quote.case_id, "fulfillment.conflict", {"operation_id": operation_id})
+            return {"operation_id": operation_id, "status": "FAILED", "code": "ORDER_ALREADY_PROCESSED"}
         current = operation.request["final_pricing"]
         customer_amount = operation.request["customer_amount"]
         variance = operation.request["platform_variance"]
         if quote.action == "CHANGE":
             target = current["target"]
-            ticket_no = supplier_result.get("ticket_no") or _ticket_no(operation.idempotency_key, target["flight_no"])
+            ticket_no = ticket.strip()
             order.flight_no, order.date = target["flight_no"], target["date"]
             order.fare, order.status, order.ticket_no = max(order.fare, target["fare"]), "CHANGED", ticket_no
             airline_amount = -current["total"]

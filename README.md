@@ -34,6 +34,14 @@ AeroAgent 是一个面向机票退改签场景的企业级垂直 Agent。它以 
 
 `/app` 是系统 of record：订单、票规、价格、案件、交易、幂等、审计都在这里。DSH 模型只负责“听懂并调用工具”，后端决定“能不能办、多少钱、怎么办”。
 
+## Windows 本地启动
+
+安装 DeepSeek Harness 桌面版和 Python 3.13 后，在项目根目录运行一次 `uv sync --frozen`。已有完整 `.venv` 时可跳过这一步。
+
+双击 `start-windows.cmd` 启动后端和 DSH Web。首次运行会将本地插件装到独立的 `var/dsh`，浏览器自动打开并连接本机服务。请保留终端窗口，按 Ctrl+C 结束。后端使用 8000 端口，Web 使用 8787 端口。可在 [API 文档](http://127.0.0.1:8000/api/docs) 查看接口。
+
+这个 Web 实例有独立的会话和模型配置。使用 DSH 模型对话时，请按页面提示登录或配置模型。后端默认使用模拟航司和模拟决策，启动脚本优先复用 `var/models` 中的本地检索模型，缺少模型时使用离线检索。
+
 ## 快速启动（约 5 分钟）
 
 先决条件：Python 3.13、[uv](https://docs.astral.sh/uv/)、已运行的 DSH Web 实例。首次 `uv sync` 需要拉依赖；首次真实检索会下载 BGE/flashrank 模型，想跳过可设 `AIR_RETRIEVAL=fallback`。

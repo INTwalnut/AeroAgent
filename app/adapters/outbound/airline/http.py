@@ -2,7 +2,6 @@
 import httpx
 
 
-
 class HttpAirlineGateway:
     """把统一退改命令映射到航司 HTTP 接口；真实字段只在这里调整。"""
 
@@ -23,16 +22,17 @@ class HttpAirlineGateway:
 
     @staticmethod
     def _normalize(payload: dict, status_code: int, key: str) -> dict:
+        if not isinstance(payload, dict):
+            return {"status": "UNKNOWN", "code": "INVALID_RECEIPT", "retryable": True}
         status = str(payload.get("status", "")).upper()
+        if not 200 <= status_code < 300 and status == "ACCEPTED":
+            status = "UNKNOWN"
         if status in {"ACCEPTED", "REJECTED", "TIMEOUT", "UNKNOWN"}:
             result = {"status": status, "supplier_reference": payload.get("supplier_reference"),
                       "raw": payload, "retryable": status in {"TIMEOUT", "UNKNOWN"}}
             if status == "REJECTED":
                 result.update(code=payload.get("code", "SUPPLIER_REJECTED"),
                               message=payload.get("message", "航司拒绝办理"))
-        elif 200 <= status_code < 300:
-            result = {"status": "ACCEPTED", "supplier_reference": payload.get("supplier_reference"),
-                      "raw": payload, "retryable": False}
         elif status_code == 409:
             result = {"status": "REJECTED", "code": payload.get("code", "SUPPLIER_REJECTED"),
                       "message": payload.get("message", "航司拒绝办理"), "raw": payload, "retryable": False}
@@ -41,8 +41,8 @@ class HttpAirlineGateway:
                       "message": payload.get("message", "航司返回未知结果"), "raw": payload, "retryable": True}
         if result["status"] == "ACCEPTED":
             # 真实票号/PNR 只能来自航司；缺失时不能伪造成功。
-            if payload.get("ticket_no") is not None:
-                result["ticket_no"] = payload["ticket_no"]
+            if isinstance(payload.get("ticket_no"), str):
+                result["ticket_no"] = payload["ticket_no"].strip()
             if payload.get("pnr") is not None:
                 result["pnr"] = payload["pnr"]
             if payload.get("refund_amount") is not None:

@@ -175,6 +175,10 @@ def test_worker_runs_watch_evaluation_while_backend_is_running(monkeypatch):
         async def close(self):
             return None
 
+    async def recover():
+        return None
+
+    monkeypatch.setattr(worker, "_recover_fulfillment", recover)
     monkeypatch.setattr(worker, "Streams", FakeStreams)
     monkeypatch.setattr(worker, "_dispatch_outbox", dispatch)
     monkeypatch.setattr(worker, "evaluate_all_watches", evaluate)

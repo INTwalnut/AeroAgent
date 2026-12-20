@@ -36,6 +36,11 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
 
 
+def has_departed(flight: FlightRecord) -> bool:
+    """以业务时区的计划起飞时刻为预订与支付截止点。"""
+    return datetime.fromisoformat(f"{flight.date}T{flight.dep_time}") <= S.now()
+
+
 def _new_order_id() -> str:
     """订单号沿用业务统一格式 ORD + 11 位数字；时间前缀 + 随机尾号避免并发碰撞。"""
     stamp = int(time.time() * 1000) % 10**8
@@ -88,8 +93,8 @@ async def create_booking(user_id: str, flight_no: str, date: str, fare_product: 
             raise BookingError("FLIGHT_NOT_FOUND", "航班不存在", 404)
         if flight.status != "scheduled":
             raise BookingError("FLIGHT_UNAVAILABLE", "该航班当前不可预订")
-        if flight.date < S.now().date().isoformat():
-            raise BookingError("FLIGHT_DEPARTED", "该航班的起飞日期已过，无法预订")
+        if has_departed(flight):
+            raise BookingError("FLIGHT_DEPARTED", "该航班的起飞时间已到，无法预订")
         if fare_product not in (flight.fares or {}):
             raise BookingError("FARE_UNAVAILABLE", "该航班没有所选票价产品")
         fare = int(flight.fares[fare_product])
@@ -138,6 +143,8 @@ async def pay_booking(booking_id: str, user_id: str, idempotency_key: str) -> di
             FlightRecord.flight_no == order.flight_no, FlightRecord.date == order.date))
         if flight is None or flight.status != "scheduled":
             raise BookingError("FLIGHT_UNAVAILABLE", "该航班已取消或不可预订，无法完成支付")
+        if has_departed(flight):
+            raise BookingError("FLIGHT_DEPARTED", "该航班的起飞时间已到，无法完成支付")
         if order.fare_product not in (flight.fares or {}):
             raise BookingError("FARE_UNAVAILABLE", "该航班当前没有所选票价产品")
         key_owner = await session.scalar(select(BookingAttemptRecord).where(

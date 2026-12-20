@@ -79,7 +79,7 @@
 }
 ```
 
-取消航班仍返回，`available=false`、`unavailable_reason=FLIGHT_CANCELLED`，其 fares 也不可用。日期早于业务当天为 `FLIGHT_DEPARTED`；其他非计划状态为 `FLIGHT_NOT_BOOKABLE`，无票价为 `FARE_UNAVAILABLE`。舱位筛选只返回具有该舱位票价的航班。Listing 不代表实时库存。
+取消航班仍返回，`available=false`、`unavailable_reason=FLIGHT_CANCELLED`，其 fares 也不可用。达到计划起飞时刻（上海时间）后，查询、预订和支付均判定为 `FLIGHT_DEPARTED`；其他非计划状态为 `FLIGHT_NOT_BOOKABLE`，无票价为 `FARE_UNAVAILABLE`。舱位筛选只返回具有该舱位票价的航班。Listing 不代表实时库存。
 
 ## 快照预订与 Mock Payment
 

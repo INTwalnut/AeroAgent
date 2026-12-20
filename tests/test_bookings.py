@@ -38,7 +38,7 @@ def _run_with_db(tmp_path, monkeypatch, callback):
             from app import config as S
             flight = await session.scalar(select(FlightRecord).where(
                 FlightRecord.status == "scheduled", FlightRecord.fares.is_not(None),
-                FlightRecord.date >= S.now().date().isoformat()).order_by(FlightRecord.date))
+                FlightRecord.date > S.now().date().isoformat()).order_by(FlightRecord.date))
             selected = (flight.flight_no, flight.date, flight.fares["Y"])
         monkeypatch.setattr(service, "SessionFactory", factory)
         projections = []
@@ -283,5 +283,35 @@ def test_booking_rejects_a_departed_flight(tmp_path, monkeypatch):
         assert rejected.value.status_code == 409
         assert rejected.value.detail["code"] == "FLIGHT_DEPARTED"
         assert projections == [], "被拒绝的预订不应刷新投影"
+
+    _run_with_db(tmp_path, monkeypatch, check)
+
+
+def test_departure_cutoff_applies_to_listing_booking_and_payment(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from app import config as S
+    from app.adapters.inbound.http import flights
+
+    async def check(api, _, factory, selected, projections):
+        monkeypatch.setattr(flights, "SessionFactory", factory)
+        flight_no, date, _ = selected
+        flight = (await flights.list_flights(USER, date=date, flight_no=flight_no))["flights"][0]
+        departure = datetime.fromisoformat(f"{date}T{flight['dep_time']}")
+        S.set_now(departure - timedelta(minutes=1))
+        request = api.BookingCreateRequest(**_command(selected))
+        created = await api.create_booking(request, USER)
+        S.set_now(departure)
+        item = (await flights.list_flights(USER, date=date, flight_no=flight_no))["flights"][0]
+        assert not item["available"] and item["unavailable_reason"] == "FLIGHT_DEPARTED"
+        with pytest.raises(HTTPException) as error:
+            await api.create_booking(request, USER)
+        assert error.value.detail["code"] == "FLIGHT_DEPARTED"
+        for delta in (timedelta(), timedelta(days=1)):
+            S.set_now(departure + delta)
+            with pytest.raises(HTTPException) as error:
+                await api.pay_booking(created["booking_id"], api.MockPaymentRequest(
+                    idempotency_key="payment-too-late"), USER)
+            assert error.value.detail["code"] == "FLIGHT_DEPARTED"
+        assert len(projections) == 1
 
     _run_with_db(tmp_path, monkeypatch, check)
